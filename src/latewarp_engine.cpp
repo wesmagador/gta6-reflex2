@@ -249,15 +249,19 @@ bool LatewarpEngine::init(ID3D12Device* device, const std::wstring& modDir) {
         return false;
     }
 
-    HRESULT hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAlloc_));
-    if (FAILED(hr)) {
-        stats_.lastHr = hr;
-        stats_.status = "falha CreateCommandAllocator";
-        shutdown();
-        return false;
+    for (uint32_t i = 0; i < kFrameSlots; ++i) {
+        HRESULT hr = device_->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&cmdAlloc_[i]));
+        if (FAILED(hr)) {
+            stats_.lastHr = hr;
+            stats_.status = "falha CreateCommandAllocator";
+            shutdown();
+            return false;
+        }
+        slotFence_[i] = 0;
     }
+    slotIdx_ = 0;
 
-    hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAlloc_, pso_, IID_PPV_ARGS(&cmdList_));
+    HRESULT hr = device_->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, cmdAlloc_[0], pso_, IID_PPV_ARGS(&cmdList_));
     if (FAILED(hr)) {
         stats_.lastHr = hr;
         stats_.status = "falha CreateCommandList";
@@ -460,7 +464,7 @@ bool LatewarpEngine::warpTexture(ID3D12CommandQueue* queue,
                                  float dPitchDeg,
                                  float edgeBlur,
                                  float strength) {
-    if (!stats_.initialized || !queue || !backbuffer || !cmdAlloc_ || !cmdList_ || !pso_) return false;
+    if (!stats_.initialized || !queue || !backbuffer || !cmdList_ || !pso_ || !fence_) return false;
 
     D3D12_RESOURCE_DESC bbDesc = backbuffer->GetDesc();
     if (bbDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || bbDesc.SampleDesc.Count != 1) {
@@ -472,6 +476,12 @@ bool LatewarpEngine::warpTexture(ID3D12CommandQueue* queue,
 
     if (!ensureTargets(w, h, bbDesc.Format)) return false;
 
+    uint32_t s = slotIdx_ % kFrameSlots;
+    if (!cmdAlloc_[s]) return false;
+    if (slotFence_[s] != 0) {
+        waitFence(slotFence_[s]);
+    }
+
     float aspect = static_cast<float>(w) / static_cast<float>(h);
     float proj[16]{}, rotRendered[16]{}, rotTarget[16]{}, matBuf[32]{};
     buildPerspectiveRowMajor(proj, fovDeg, aspect);
@@ -479,12 +489,12 @@ bool LatewarpEngine::warpTexture(ID3D12CommandQueue* queue,
     buildRotationRowMajor(rotTarget, dYawDeg, dPitchDeg);
     if (!buildMatrixBuffer(matBuf, rotTarget, proj, rotRendered, proj)) return false;
 
-    HRESULT hr = cmdAlloc_->Reset();
+    HRESULT hr = cmdAlloc_[s]->Reset();
     if (FAILED(hr)) {
         stats_.lastHr = hr;
         return false;
     }
-    hr = cmdList_->Reset(cmdAlloc_, pso_);
+    hr = cmdList_->Reset(cmdAlloc_[s], pso_);
     if (FAILED(hr)) {
         stats_.lastHr = hr;
         return false;
@@ -542,21 +552,34 @@ bool LatewarpEngine::warpTexture(ID3D12CommandQueue* queue,
 
     ID3D12CommandList* lists[] = {cmdList_};
     queue->ExecuteCommandLists(1, lists);
-    waitGpu(queue);
+    uint64_t val = ++fenceVal_;
+    if (SUCCEEDED(queue->Signal(fence_, val))) {
+        slotFence_[s] = val;
+    }
+    slotIdx_ = (slotIdx_ + 1) % kFrameSlots;
 
     stats_.status = stats_.ngxDllFound ? "FrameWarp (CS + NGX DLL)" : "FrameWarp D3D12 CS ativo";
     return true;
 }
 
-void LatewarpEngine::waitGpu(ID3D12CommandQueue* queue) {
-    if (!queue || !fence_ || !fenceEvent_) return;
-    uint64_t val = ++fenceVal_;
-    if (SUCCEEDED(queue->Signal(fence_, val))) {
-        if (fence_->GetCompletedValue() < val) {
-            fence_->SetEventOnCompletion(val, fenceEvent_);
-            WaitForSingleObject(fenceEvent_, 200);
+void LatewarpEngine::waitFence(uint64_t val) {
+    if (!fence_ || !fenceEvent_ || val == 0) return;
+    if (fence_->GetCompletedValue() < val) {
+        fence_->SetEventOnCompletion(val, fenceEvent_);
+        WaitForSingleObject(fenceEvent_, 500);
+    }
+}
+
+void LatewarpEngine::flush(ID3D12CommandQueue* queue) {
+    if (!fence_ || !fenceEvent_) return;
+    if (queue) {
+        uint64_t val = ++fenceVal_;
+        if (SUCCEEDED(queue->Signal(fence_, val))) {
+            waitFence(val);
+            return;
         }
     }
+    waitFence(fenceVal_);
 }
 
 void LatewarpEngine::releaseTargets() {
@@ -583,9 +606,12 @@ void LatewarpEngine::shutdown() {
         cmdList_->Release();
         cmdList_ = nullptr;
     }
-    if (cmdAlloc_) {
-        cmdAlloc_->Release();
-        cmdAlloc_ = nullptr;
+    for (uint32_t i = 0; i < kFrameSlots; ++i) {
+        if (cmdAlloc_[i]) {
+            cmdAlloc_[i]->Release();
+            cmdAlloc_[i] = nullptr;
+        }
+        slotFence_[i] = 0;
     }
     if (fence_) {
         fence_->Release();

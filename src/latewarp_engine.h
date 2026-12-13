@@ -30,6 +30,7 @@ public:
                      float edgeBlur,
                      float strength);
     void onResize();
+    void flush(ID3D12CommandQueue* queue);
     void shutdown();
 
     const LatewarpStats& stats() const { return stats_; }
@@ -49,7 +50,9 @@ private:
     bool ensurePipeline();
     bool ensureTargets(uint32_t w, uint32_t h, DXGI_FORMAT bbFormat);
     void releaseTargets();
-    void waitGpu(ID3D12CommandQueue* queue);
+    void waitFence(uint64_t val);
+
+    static constexpr uint32_t kFrameSlots = 3;
 
     ID3D12Device* device_ = nullptr;
     ID3D12RootSignature* rootSig_ = nullptr;
@@ -59,7 +62,9 @@ private:
 
     ID3D12Resource* srcTex_ = nullptr;
     ID3D12Resource* dstTex_ = nullptr;
-    ID3D12CommandAllocator* cmdAlloc_ = nullptr;
+    ID3D12CommandAllocator* cmdAlloc_[kFrameSlots]{};
+    uint64_t slotFence_[kFrameSlots]{};
+    uint32_t slotIdx_ = 0;
     ID3D12GraphicsCommandList* cmdList_ = nullptr;
     ID3D12Fence* fence_ = nullptr;
     HANDLE fenceEvent_ = nullptr;

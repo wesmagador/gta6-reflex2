@@ -32,7 +32,7 @@ enum ReflexMode : int {
 struct Reflex2Config {
     int reflexMode = REFLEX_BOOST;  // 0=Off, 1=On, 2=On+Boost
     bool frameWarp = true;
-    float drawAhead = 0.70f;
+    float drawAhead = 0.50f;
     float mouseSens = 0.35f;
     int inputDelayMs = 0;
     float edgeBlur = 0.25f;
@@ -66,6 +66,7 @@ int g_menuCursor = 0;
 std::mutex g_deltaMtx;
 DeltaSample g_deltas[kDeltaCap]{};
 size_t g_deltaHead = 0;
+ULONGLONG g_lastConsumeTimeMs = 0;
 HANDLE g_rawThread = nullptr;
 HWND g_rawHwnd = nullptr;
 std::atomic<DWORD> g_rawThreadId{0};
@@ -199,7 +200,7 @@ void loadConfig() {
     g_cfg.reflexMode = std::clamp<int>(
         GetPrivateProfileIntA("reflex2", "reflex_mode", 2, g_iniPath.c_str()), 0, REFLEX_COUNT - 1);
     g_cfg.frameWarp = GetPrivateProfileIntA("reflex2", "frame_warp", 1, g_iniPath.c_str()) != 0;
-    g_cfg.drawAhead = readFloat("draw_ahead", 0.70f, 0.0f, 2.0f);
+    g_cfg.drawAhead = readFloat("draw_ahead", 0.50f, 0.0f, 2.0f);
     g_cfg.mouseSens = readFloat("mouse_sens", 0.35f, 0.05f, 2.0f);
     g_cfg.inputDelayMs = std::clamp<int>(
         GetPrivateProfileIntA("reflex2", "input_delay_ms", 0, g_iniPath.c_str()), 0, 30);
@@ -283,18 +284,24 @@ void computePendingWarpAngles(float* outYawDeg, float* outPitchDeg) {
     float sumY = 0.0f;
 
     ULONGLONG now = GetTickCount64();
-    ULONGLONG endCut = now - static_cast<ULONGLONG>(g_cfg.inputDelayMs);
-    ULONGLONG startCut = (endCut > 24ULL) ? (endCut - 24ULL) : 0ULL;
+    ULONGLONG endCut = (now > static_cast<ULONGLONG>(g_cfg.inputDelayMs))
+                           ? (now - static_cast<ULONGLONG>(g_cfg.inputDelayMs))
+                           : 0ULL;
+    ULONGLONG floorCut = (endCut > 16ULL) ? (endCut - 16ULL) : 0ULL;
+    ULONGLONG startCut = (g_lastConsumeTimeMs > floorCut) ? g_lastConsumeTimeMs : floorCut;
 
     {
         std::lock_guard<std::mutex> lk(g_deltaMtx);
         for (size_t i = 0; i < kDeltaCap; ++i) {
             const DeltaSample& s = g_deltas[i];
-            if (s.tMs >= startCut && s.tMs <= endCut) {
+            if (s.tMs > startCut && s.tMs <= endCut) {
                 sumX += s.dx;
                 sumY += s.dy;
             }
         }
+    }
+    if (endCut > g_lastConsumeTimeMs) {
+        g_lastConsumeTimeMs = endCut;
     }
 
     // Raw mouse counts -> small camera turn angles scaled by Draw Ahead
@@ -325,9 +332,11 @@ void computePendingWarpAngles(float* outYawDeg, float* outPitchDeg) {
         }
     }
 
-    *outYawDeg = std::clamp(yaw, -6.5f, 6.5f);
-    *outPitchDeg = std::clamp(pitch, -4.5f, 4.5f);
+    *outYawDeg = std::clamp(yaw, -3.5f, 3.5f);
+    *outPitchDeg = std::clamp(pitch, -2.5f, 2.5f);
 }
+
+thread_local bool t_inOwnExec = false;
 
 // ---------------------------------------------------------------------------
 // D3D12 Hook Callbacks
@@ -335,15 +344,23 @@ void computePendingWarpAngles(float* outYawDeg, float* outPitchDeg) {
 void STDMETHODCALLTYPE hookExecuteCommandLists(ID3D12CommandQueue* queue,
                                               UINT numLists,
                                               ID3D12CommandList* const* lists) {
-    if (queue && !g_shuttingDown.load()) {
-        D3D12_COMMAND_QUEUE_DESC desc = queue->GetDesc();
-        if (desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-            if (g_queue != queue) {
-                std::lock_guard<std::mutex> lk(g_gfxMtx);
-                if (!g_queue) {
-                    g_queue = queue;
-                    g_queue->AddRef();
-                    writeLog("Reflex2: DIRECT CommandQueue capturada (%p)", queue);
+    if (queue && !t_inOwnExec && !g_shuttingDown.load()) {
+        ID3D12Device* devSnap = g_device;
+        if (devSnap) {
+            D3D12_COMMAND_QUEUE_DESC desc = queue->GetDesc();
+            if (desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT && g_queue != queue) {
+                ID3D12Device* qDev = nullptr;
+                if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&qDev))) && qDev) {
+                    if (qDev == devSnap) {
+                        std::lock_guard<std::mutex> lk(g_gfxMtx);
+                        if (g_queue != queue) {
+                            if (g_queue) g_queue->Release();
+                            g_queue = queue;
+                            g_queue->AddRef();
+                            writeLog("Reflex2: DIRECT CommandQueue capturada (%p, device=%p)", queue, qDev);
+                        }
+                    }
+                    qDev->Release();
                 }
             }
         }
@@ -440,9 +457,11 @@ void runReflexAndFrameWarpBeforePresent(IDXGISwapChain* sc) {
             ID3D12Resource* bb = nullptr;
             if (SUCCEEDED(sc3->GetBuffer(idx, IID_PPV_ARGS(&bb))) && bb) {
                 std::lock_guard<std::mutex> lk(g_gfxMtx);
+                t_inOwnExec = true;
                 bool ok = g_warp.warpTexture(
                     g_queue, bb, D3D12_RESOURCE_STATE_PRESENT,
                     g_liveFovDeg.load(), dYaw, dPitch, g_cfg.edgeBlur, 1.0f);
+                t_inOwnExec = false;
                 bb->Release();
                 if (ok) {
                     warpAttempted = true;
@@ -496,7 +515,6 @@ void runReflexAfterPresent() {
     }
 
     uint64_t nextFid = g_frameId.load();
-    g_nvapi.sleep(dev);
     g_nvapi.setMarker(dev, nextFid, NV_SIMULATION_START);
     g_nvapi.setMarker(dev, nextFid, NV_INPUT_SAMPLE);
     g_nvapi.setMarker(dev, nextFid, NV_SIMULATION_END);
@@ -537,6 +555,7 @@ HRESULT STDMETHODCALLTYPE hookResizeBuffers(IDXGISwapChain* sc,
                                             UINT flags) {
     {
         std::lock_guard<std::mutex> lk(g_gfxMtx);
+        g_warp.flush(g_queue);
         g_warp.onResize();
     }
     writeLog("Reflex2: ResizeBuffers(%ux%u, fmt=%u)", w, h, static_cast<unsigned>(fmt));

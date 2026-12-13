@@ -147,7 +147,7 @@ public:
         p.bLowLatencyMode = lowLatency ? 1 : 0;
         p.bLowLatencyBoost = (lowLatency && boost) ? 1 : 0;
         p.minimumIntervalUs = (fpsCap > 0) ? (1000000u / fpsCap) : 0u;
-        p.bUseMarkersToOptimize = 1;
+        p.bUseMarkersToOptimize = 0;
         p.bUseMinQueueTime = 0;
         lastStatus_ = fnSetSleepMode_(dev, &p);
         return lastStatus_;

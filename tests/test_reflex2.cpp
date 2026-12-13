@@ -242,6 +242,7 @@ int main() {
         std::printf("[FAIL] LatewarpEngine::warpTexture failed (%s)\n", warp.stats().status.c_str());
         return 12;
     }
+    warp.flush(queue);
 
     ca->Reset();
     cl->Reset(ca, nullptr);
@@ -270,6 +271,44 @@ int main() {
         return 13;
     }
 
+    // 5. 1920x1080 120-frame non-blocking RTX 4060 throughput benchmark
+    D3D12_RESOURCE_DESC hdDesc = texDesc;
+    hdDesc.Width = 1920;
+    hdDesc.Height = 1080;
+    ID3D12Resource* hdTex = nullptr;
+    if (FAILED(dev->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &hdDesc,
+                                            D3D12_RESOURCE_STATE_PRESENT, nullptr, IID_PPV_ARGS(&hdTex))) || !hdTex) {
+        return 14;
+    }
+    // Warm up resize target allocation once before timing
+    if (!warp.warpTexture(queue, hdTex, D3D12_RESOURCE_STATE_PRESENT, 55.0f, 1.2f, 0.3f, 0.25f, 1.0f)) {
+        return 15;
+    }
+    warp.flush(queue);
+
+    LARGE_INTEGER qFreq{}, qT0{}, qT1{};
+    QueryPerformanceFrequency(&qFreq);
+    QueryPerformanceCounter(&qT0);
+    constexpr int kBenchFrames = 120;
+    for (int f = 0; f < kBenchFrames; ++f) {
+        if (!warp.warpTexture(queue, hdTex, D3D12_RESOURCE_STATE_PRESENT, 55.0f, 1.5f, -0.4f, 0.25f, 1.0f)) {
+            return 16;
+        }
+    }
+    warp.flush(queue);
+    QueryPerformanceCounter(&qT1);
+
+    double elapsedMs = (static_cast<double>(qT1.QuadPart - qT0.QuadPart) * 1000.0) / static_cast<double>(qFreq.QuadPart);
+    double msPerFrame = elapsedMs / static_cast<double>(kBenchFrames);
+    double fps = 1000.0 / (msPerFrame > 0.001 ? msPerFrame : 0.001);
+    std::printf("[PASS] 1920x1080 120-frame benchmark: %.2f ms total (%.3f ms/frame | %.1f FPS)\n",
+                elapsedMs, msPerFrame, fps);
+    if (fps < 120.0) {
+        std::printf("[FAIL] Expected >= 120.0 FPS, got %.1f FPS\n", fps);
+        return 17;
+    }
+
+    hdTex->Release();
     CloseHandle(ev);
     fnc->Release();
     cl->Release();
