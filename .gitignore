@@ -1,0 +1,13 @@
+build/
+*.pdb
+*.obj
+*.exp
+*.o
+dist/Reflex2.ini
+dist/Reflex2.log
+dist/nvngx_latewarp.dll
+dist/_nvngx.dll
+__pycache__/
+*.pyc
+.DS_Store
+Thumbs.db
