@@ -18,9 +18,9 @@ Mod `.asi` em C++17 para **GTA VI (Vodka / ViceHook)** inspirado em [chasmlol/re
 2. Copie [`dist/Reflex2.asi`](dist/Reflex2.asi) para `%LOCALAPPDATA%\larp\mods\Reflex2.asi` (o [`build.bat`](build.bat) já copia automaticamente).
 3. Inicie o GTA VI pelo Vodka e entre no jogo.
 
-## Controles e Menu (`F9`)
+## Controles e Menu (`F1`)
 
-- **`F9`**: Abre/fecha o menu de configuração in-game do **NVIDIA Reflex 2**.
+- **`F1`**: Abre/fecha o menu de configuração in-game do **NVIDIA Reflex 2**.
 - **`Page Up` / `Page Down`**: Aumenta ou diminui o **Draw Ahead** (`±0.10`, padrão `0.70`, `0.00` desliga a predição).
 - **Opções salvas em `Reflex2.ini`**:
   - `reflex_mode` (`0` Desligado, `1` Ligado, `2` Ligado + Boost)

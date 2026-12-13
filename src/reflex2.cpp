@@ -705,7 +705,7 @@ void drawTelemetryHud() {
     drawText(line3, x + 0.010f, y + 0.070f, 0.0140f, g_cfg.frameWarp ? 0x22C55EFFu : 0x94A3B8FFu, 0);
 
     char line4[64]{};
-    std::snprintf(line4, sizeof(line4), "Angulo Warp: %.2f deg  [F9 Menu]", g_statWarpDeg.load());
+    std::snprintf(line4, sizeof(line4), "Angulo Warp: %.2f deg  [F1 Menu]", g_statWarpDeg.load());
     drawText(line4, x + 0.010f, y + 0.091f, 0.0135f, 0x94A3B8FFu, 0);
 }
 
@@ -821,14 +821,14 @@ void drawMenu() {
         iy += itemH;
     }
 
-    drawText("F9: Fechar  |  Setas: Ajustar  |  PgUp/PgDn: Draw Ahead",
+    drawText("F1: Fechar  |  Setas: Ajustar  |  PgUp/PgDn: Draw Ahead",
              x + 0.012f, y + totalH - 0.025f, 0.0135f, 0x94A3B8FFu, 0);
 }
 
 void onKeyboard(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL, BOOL isUpNow) {
     if (isUpNow) return;
 
-    if (key == VK_F9) {
+    if (key == VK_F1) {
         g_menuOpen.store(!g_menuOpen.load());
         return;
     }
@@ -865,7 +865,7 @@ void onKeyboard(DWORD key, WORD, BYTE, BOOL, BOOL, BOOL, BOOL isUpNow) {
 }
 
 void scriptMain() {
-    showNotification("NVIDIA Reflex 2 + Frame Warp carregado! [F9]");
+    showNotification("NVIDIA Reflex 2 + Frame Warp carregado! [F1]");
 
     while (!g_shuttingDown.load()) {
         Ped me = PLAYER::PLAYER_PED_ID();
