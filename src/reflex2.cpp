@@ -88,7 +88,13 @@ std::mutex g_gfxMtx;
 NvApiReflex g_nvapi{};
 LatewarpEngine g_warp{};
 ID3D12Device* g_device = nullptr;
-ID3D12CommandQueue* g_queue = nullptr;
+constexpr size_t kMaxTrackedQueues = 8;
+constexpr size_t kMaxIgnoredQueues = 16;
+ID3D12CommandQueue* g_directQueues[kMaxTrackedQueues]{};
+std::atomic<size_t> g_directQueueCount{0};
+std::atomic<int> g_lastDirectQueueIdx{-1};
+void* g_ignoredQueues[kMaxIgnoredQueues]{};
+std::atomic<size_t> g_ignoredQueueCount{0};
 IDXGISwapChain3* g_swapChain = nullptr;
 HANDLE g_hookThread = nullptr;
 bool g_hooksInstalled = false;
@@ -338,29 +344,106 @@ void computePendingWarpAngles(float* outYawDeg, float* outPitchDeg) {
 
 thread_local bool t_inOwnExec = false;
 
+void resetTrackedQueuesLocked() {
+    size_t n = g_directQueueCount.exchange(0, std::memory_order_acq_rel);
+    g_lastDirectQueueIdx.store(-1, std::memory_order_release);
+    g_ignoredQueueCount.store(0, std::memory_order_release);
+
+    for (size_t i = 0; i < kMaxTrackedQueues; ++i) {
+        if (i < n && g_directQueues[i]) {
+            g_directQueues[i]->Release();
+        } else if (g_directQueues[i]) {
+            g_directQueues[i]->Release();
+        }
+        g_directQueues[i] = nullptr;
+    }
+    for (size_t i = 0; i < kMaxIgnoredQueues; ++i) {
+        g_ignoredQueues[i] = nullptr;
+    }
+}
+
+ID3D12CommandQueue* getActiveQueueLocked() {
+    size_t n = g_directQueueCount.load(std::memory_order_acquire);
+    int idx = g_lastDirectQueueIdx.load(std::memory_order_acquire);
+    if (idx >= 0 && static_cast<size_t>(idx) < n && g_directQueues[idx]) {
+        return g_directQueues[idx];
+    }
+    return (n > 0) ? g_directQueues[0] : nullptr;
+}
+
 // ---------------------------------------------------------------------------
 // D3D12 Hook Callbacks
 // ---------------------------------------------------------------------------
 void STDMETHODCALLTYPE hookExecuteCommandLists(ID3D12CommandQueue* queue,
                                               UINT numLists,
                                               ID3D12CommandList* const* lists) {
-    if (queue && !t_inOwnExec && !g_shuttingDown.load()) {
+    if (queue && !t_inOwnExec && !g_shuttingDown.load(std::memory_order_relaxed)) {
         ID3D12Device* devSnap = g_device;
         if (devSnap) {
-            D3D12_COMMAND_QUEUE_DESC desc = queue->GetDesc();
-            if (desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT && g_queue != queue) {
-                ID3D12Device* qDev = nullptr;
-                if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&qDev))) && qDev) {
-                    if (qDev == devSnap) {
-                        std::lock_guard<std::mutex> lk(g_gfxMtx);
-                        if (g_queue != queue) {
-                            if (g_queue) g_queue->Release();
-                            g_queue = queue;
-                            g_queue->AddRef();
-                            writeLog("Reflex2: DIRECT CommandQueue capturada (%p, device=%p)", queue, qDev);
+            bool known = false;
+            size_t nDirect = g_directQueueCount.load(std::memory_order_acquire);
+            for (size_t i = 0; i < nDirect && i < kMaxTrackedQueues; ++i) {
+                if (g_directQueues[i] == queue) {
+                    g_lastDirectQueueIdx.store(static_cast<int>(i), std::memory_order_relaxed);
+                    known = true;
+                    break;
+                }
+            }
+            if (!known) {
+                size_t nIgnored = g_ignoredQueueCount.load(std::memory_order_acquire);
+                for (size_t i = 0; i < nIgnored && i < kMaxIgnoredQueues; ++i) {
+                    if (g_ignoredQueues[i] == queue) {
+                        known = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!known) {
+                D3D12_COMMAND_QUEUE_DESC desc = queue->GetDesc();
+                bool matchDirect = false;
+                if (desc.Type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                    ID3D12Device* qDev = nullptr;
+                    if (SUCCEEDED(queue->GetDevice(IID_PPV_ARGS(&qDev))) && qDev) {
+                        matchDirect = (qDev == devSnap);
+                        qDev->Release();
+                    }
+                }
+
+                std::lock_guard<std::mutex> lk(g_gfxMtx);
+                if (g_device == devSnap) {
+                    if (matchDirect) {
+                        size_t cur = g_directQueueCount.load(std::memory_order_relaxed);
+                        bool exists = false;
+                        for (size_t i = 0; i < cur && i < kMaxTrackedQueues; ++i) {
+                            if (g_directQueues[i] == queue) {
+                                g_lastDirectQueueIdx.store(static_cast<int>(i), std::memory_order_relaxed);
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if (!exists && cur < kMaxTrackedQueues) {
+                            queue->AddRef();
+                            g_directQueues[cur] = queue;
+                            g_directQueueCount.store(cur + 1, std::memory_order_release);
+                            g_lastDirectQueueIdx.store(static_cast<int>(cur), std::memory_order_relaxed);
+                            writeLog("Reflex2: DIRECT CommandQueue #%zu registrada (%p, device=%p)",
+                                     cur, queue, devSnap);
+                        }
+                    } else {
+                        size_t curIgn = g_ignoredQueueCount.load(std::memory_order_relaxed);
+                        bool exists = false;
+                        for (size_t i = 0; i < curIgn && i < kMaxIgnoredQueues; ++i) {
+                            if (g_ignoredQueues[i] == queue) {
+                                exists = true;
+                                break;
+                            }
+                        }
+                        if (!exists && curIgn < kMaxIgnoredQueues) {
+                            g_ignoredQueues[curIgn] = queue;
+                            g_ignoredQueueCount.store(curIgn + 1, std::memory_order_release);
                         }
                     }
-                    qDev->Release();
                 }
             }
         }
@@ -397,6 +480,7 @@ void runReflexAndFrameWarpBeforePresent(IDXGISwapChain* sc) {
     {
         std::lock_guard<std::mutex> lk(g_gfxMtx);
         if (g_device != dev) {
+            resetTrackedQueuesLocked();
             if (g_device) g_device->Release();
             g_device = dev;
             g_device->AddRef();
@@ -436,7 +520,7 @@ void runReflexAndFrameWarpBeforePresent(IDXGISwapChain* sc) {
     // 2. Reflex 2 Frame Warp Pass right before Present
     bool warpAttempted = false;
     if (g_cfg.frameWarp && g_cfg.drawAhead > 0.005f && g_inGameplay.load() &&
-        !g_menuOpen.load() && gameHasFocus() && g_queue) {
+        !g_menuOpen.load() && gameHasFocus() && g_directQueueCount.load(std::memory_order_acquire) > 0) {
         if (!g_warp.stats().initialized || g_warp.device() != dev) {
             std::lock_guard<std::mutex> lk(g_gfxMtx);
             if (g_warp.init(dev, g_baseDirW)) {
@@ -456,17 +540,25 @@ void runReflexAndFrameWarpBeforePresent(IDXGISwapChain* sc) {
             UINT idx = sc3->GetCurrentBackBufferIndex();
             ID3D12Resource* bb = nullptr;
             if (SUCCEEDED(sc3->GetBuffer(idx, IID_PPV_ARGS(&bb))) && bb) {
-                std::lock_guard<std::mutex> lk(g_gfxMtx);
-                t_inOwnExec = true;
-                bool ok = g_warp.warpTexture(
-                    g_queue, bb, D3D12_RESOURCE_STATE_PRESENT,
-                    g_liveFovDeg.load(), dYaw, dPitch, g_cfg.edgeBlur, 1.0f);
-                t_inOwnExec = false;
+                bool ok = false;
+                bool attempted = false;
+                {
+                    std::lock_guard<std::mutex> lk(g_gfxMtx);
+                    ID3D12CommandQueue* activeQueue = getActiveQueueLocked();
+                    if (activeQueue) {
+                        attempted = true;
+                        t_inOwnExec = true;
+                        ok = g_warp.warpTexture(
+                            activeQueue, bb, D3D12_RESOURCE_STATE_PRESENT,
+                            g_liveFovDeg.load(), dYaw, dPitch, g_cfg.edgeBlur, 1.0f);
+                        t_inOwnExec = false;
+                    }
+                }
                 bb->Release();
-                if (ok) {
+                if (attempted && ok) {
                     warpAttempted = true;
                     g_statWarpFailures.store(0);
-                } else {
+                } else if (attempted) {
                     int fails = g_statWarpFailures.fetch_add(1) + 1;
                     if (fails == 1 || fails >= 5) {
                         writeLog("Reflex2: FrameWarp erro #%d (%s, hr=0x%08lX)",
@@ -555,7 +647,8 @@ HRESULT STDMETHODCALLTYPE hookResizeBuffers(IDXGISwapChain* sc,
                                             UINT flags) {
     {
         std::lock_guard<std::mutex> lk(g_gfxMtx);
-        g_warp.flush(g_queue);
+        ID3D12CommandQueue* activeQueue = getActiveQueueLocked();
+        g_warp.flush(activeQueue);
         g_warp.onResize();
     }
     writeLog("Reflex2: ResizeBuffers(%ux%u, fmt=%u)", w, h, static_cast<unsigned>(fmt));
@@ -658,7 +751,7 @@ DWORD WINAPI installD3D12HooksWorker(LPVOID) {
 }
 
 // ---------------------------------------------------------------------------
-// ViceHook HUD & F9 Configuration Menu
+// ViceHook HUD & F1 Configuration Menu
 // ---------------------------------------------------------------------------
 const char* reflexModeName(int m) {
     switch (m) {
@@ -928,10 +1021,7 @@ BOOL APIENTRY DllMain(HMODULE hMod, DWORD reason, LPVOID) {
                 g_swapChain->Release();
                 g_swapChain = nullptr;
             }
-            if (g_queue) {
-                g_queue->Release();
-                g_queue = nullptr;
-            }
+            resetTrackedQueuesLocked();
             if (g_device) {
                 g_device->Release();
                 g_device = nullptr;
